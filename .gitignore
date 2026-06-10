@@ -1,0 +1,16 @@
+# Dependencies
+node_modules/
+
+# Build folders
+dist/
+
+# Environment variables
+.env
+
+# Generated outputs
+outputs/
+code-runs/
+
+# OS files
+.DS_Store
+Thumbs.db
