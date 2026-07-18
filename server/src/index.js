@@ -1,8 +1,10 @@
+import "dotenv/config";
 import cors from "cors";
 import express from "express";
 import { randomUUID } from "crypto";
 import { createServer } from "http";
 import { Server } from "socket.io";
+import { connectDB } from "./db.js";
 import { executeCode, fileNames } from "./services/codeRunner.js";
 import {
   createRoom,
@@ -19,13 +21,15 @@ import {
   primaryHostRejoin,
   updateHeartbeat,
   checkStaleLocks,
-  cleanupIdleRooms,
   getRoom,
   serializeUsers,
   getRoomStateForNewMember,
+  saveSnapshot,
+  getSnapshotList,
+  getSnapshotCode,
 } from "./roomManager.js";
 
-const PORT = 4000;
+const PORT = process.env.PORT || 4000;
 
 const app = express();
 const httpServer = createServer(app);
@@ -386,6 +390,32 @@ io.on("connection", (socket) => {
     });
   });
 
+
+  // ── History: Save Snapshot ──────────────────────────────────────────────────
+  // Payload: { roomId }
+  socket.on("history:save", ({ roomId }) => {
+    const result = saveSnapshot(roomId, { socketId: socket.id });
+    if (result.error) {
+      socket.emit("room:error", { message: result.error });
+      return;
+    }
+    // Broadcast updated snapshot list (metadata only) to whole room
+    const listResult = getSnapshotList(roomId);
+    io.to(roomId).emit("history:updated", { snapshots: listResult.snapshots });
+    console.log(`[history] v${result.meta.version} saved in ${roomId} by ${result.meta.savedBy}`);
+  });
+
+  // ── History: View Snapshot Code ─────────────────────────────────────────────
+  // Payload: { roomId, version }
+  socket.on("history:view", ({ roomId, version }) => {
+    const result = getSnapshotCode(roomId, { version });
+    if (result.error) {
+      socket.emit("room:error", { message: result.error });
+      return;
+    }
+    socket.emit("history:snapshot_code", result);
+  });
+
   // ── Heartbeat ───────────────────────────────────────────────────────────────
   // Emitted by: client every 3 seconds to signal they're still alive
   // Payload:    { roomId }
@@ -436,13 +466,16 @@ setInterval(() => {
   }
 }, 5000);
 
-// Clean up idle empty rooms every 10 minutes
-setInterval(() => {
-  cleanupIdleRooms();
-}, 10 * 60 * 1000);
+
 
 // ─── Start ────────────────────────────────────────────────────────────────────
 
-httpServer.listen(PORT, () => {
-  console.log(`CodeDrive server running on http://localhost:${PORT}`);
+// We connect to MongoDB BEFORE starting the server to listen, so that if the
+// connection string is wrong or Atlas is unreachable, the app fails loudly
+// and immediately on startup — rather than starting up "successfully" and
+// only breaking later when someone tries to save a snapshot.
+connectDB().then(() => {
+  httpServer.listen(PORT, () => {
+    console.log(`CodeDrive server running on http://localhost:${PORT}`);
+  });
 });

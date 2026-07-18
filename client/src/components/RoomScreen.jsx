@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import Editor from "@monaco-editor/react";
 import { socket } from "../socket.js";
 
@@ -9,14 +9,8 @@ const STARTER_CODE = {
   cpp:        `#include <iostream>\nusing namespace std;\n\nint main() {\n  cout << "Hello from CodeDrive" << endl;\n  return 0;\n}`,
 };
 
-const MONACO_LANG = {
-  javascript: "javascript",
-  python:     "python",
-  java:       "java",
-  cpp:        "cpp",
-};
-
-// ─── Helpers ──────────────────────────────────────────────────────────────────
+const MONACO_LANG = { javascript: "javascript", python: "python", java: "java", cpp: "cpp" };
+const LANG_LABELS  = { javascript: "JavaScript", python: "Python", java: "Java", cpp: "C++" };
 
 function parseRunResult(result) {
   const lines = [];
@@ -39,8 +33,13 @@ function parseRunResult(result) {
     result.stderr.split("\n").forEach((l) => lines.push({ text: l, type: "stderr" }));
   }
   if (!result.output && !result.stderr) lines.push({ text: "Program finished with no output.", type: "meta" });
-  if (result.exitCode !== null && result.exitCode !== 0) lines.push({ text: `── exited with code ${result.exitCode} ──`, type: "meta" });
+  if (result.exitCode !== null && result.exitCode !== 0)
+    lines.push({ text: `── exited with code ${result.exitCode} ──`, type: "meta" });
   return lines;
+}
+
+function formatTime(ts) {
+  return new Date(ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 }
 
 function Toast({ toasts }) {
@@ -56,27 +55,25 @@ function Toast({ toasts }) {
 // ─── RoomScreen ───────────────────────────────────────────────────────────────
 
 export default function RoomScreen({ roomData, setRoomData, onLeave }) {
-  const { roomId, passcode, userName, isHost } = roomData;
+  const { roomId, userName, isHost } = roomData;
 
-  // ── Editor state ────────────────────────────────────────────────────────────
+  // ── Editor ──────────────────────────────────────────────────────────────────
   const [code, setCode]         = useState(roomData.code || STARTER_CODE[roomData.language]);
   const [language, setLanguage] = useState(roomData.language || "javascript");
   const editorRef               = useRef(null);
   const monacoRef               = useRef(null);
   const previousCode            = useRef(code);
 
-  // ── Users & presence ────────────────────────────────────────────────────────
-  const [users, setUsers]       = useState(roomData.users || {});
+  // ── Users ───────────────────────────────────────────────────────────────────
+  const [users, setUsers] = useState(roomData.users || {});
 
   // ── Line locks ──────────────────────────────────────────────────────────────
-  // { lineNumber → { socketId, userName, color } }
-  const [lineLocks, setLineLocks]   = useState({});
-  const currentLine                 = useRef(null);
-  const decorationsRef              = useRef([]);
+  const [lineLocks, setLineLocks] = useState({});
+  const currentLine               = useRef(null);
+  const decorationsRef            = useRef([]);
 
-  // ── Host approval panel ─────────────────────────────────────────────────────
+  // ── Pending requests ────────────────────────────────────────────────────────
   const [pendingRequests, setPendingRequests] = useState([]);
-  // [{ socketId, name }]
 
   // ── Chat ────────────────────────────────────────────────────────────────────
   const [messages, setMessages] = useState([]);
@@ -86,26 +83,33 @@ export default function RoomScreen({ roomData, setRoomData, onLeave }) {
   // ── Output ──────────────────────────────────────────────────────────────────
   const [outputLines, setOutputLines] = useState(null);
   const [isRunning, setIsRunning]     = useState(false);
+  const [outputOpen, setOutputOpen]   = useState(false);
+
+  // ── History ─────────────────────────────────────────────────────────────────
+  const [snapshots, setSnapshots]           = useState(roomData.snapshots || []);
+  const [previewCode, setPreviewCode]       = useState(null);   // { code, language, version }
+  const [previewLoading, setPreviewLoading] = useState(false);
+
+  // ── Panels ──────────────────────────────────────────────────────────────────
+  const [sidebar, setSidebar]       = useState(null);             // null | "open"
+  const [rightTab, setRightTab]     = useState(null);             // null | "chat" | "history"
 
   // ── Toasts ──────────────────────────────────────────────────────────────────
-  const [toasts, setToasts]   = useState([]);
+  const [toasts, setToasts] = useState([]);
 
-  // ─── Toast helper ──────────────────────────────────────────────────────────
   function showToast(message, type = "info") {
     const id = Date.now() + Math.random();
-    setToasts((prev) => [...prev, { id, message, type }]);
-    setTimeout(() => setToasts((prev) => prev.filter((t) => t.id !== id)), 3500);
+    setToasts((p) => [...p, { id, message, type }]);
+    setTimeout(() => setToasts((p) => p.filter((t) => t.id !== id)), 3500);
   }
 
   // ─── Socket events ─────────────────────────────────────────────────────────
   useEffect(() => {
-    // Someone else updated the code
     socket.on("code:update", ({ code: newCode }) => {
       setCode(newCode);
       previousCode.current = newCode;
     });
 
-    // Host changed the language
     socket.on("language:changed", ({ language: lang, changedBy }) => {
       setLanguage(lang);
       setCode(STARTER_CODE[lang]);
@@ -113,195 +117,125 @@ export default function RoomScreen({ roomData, setRoomData, onLeave }) {
       showToast(`${changedBy} changed language to ${lang}`, "info");
     });
 
-    // User list updated (join, leave, kick)
-    socket.on("room:users_updated", ({ users: updatedUsers }) => {
-      setUsers(updatedUsers);
-    });
+    socket.on("room:users_updated", ({ users: u }) => setUsers(u));
 
-    // Host changed (primary host rejoined or temp host promoted)
     socket.on("room:host_changed", ({ newHostSocketId, message }) => {
       if (message) showToast(message, "info");
-      // If this socket is the new host, update isHost
-      if (newHostSocketId === socket.id) {
-        setRoomData((prev) => ({ ...prev, isHost: true }));
-      }
+      if (newHostSocketId === socket.id) setRoomData((p) => ({ ...p, isHost: true }));
     });
 
-    // New join request — only host sees this
     socket.on("room:join_request", ({ socketId, name }) => {
-      setPendingRequests((prev) => [...prev, { socketId, name }]);
+      setPendingRequests((p) => [...p, { socketId, name }]);
       showToast(`${name} wants to join`, "info");
     });
 
-    // Line locked by someone else
-    socket.on("line:locked", ({ lineNumber, socketId, userName: lockUser, color }) => {
-      setLineLocks((prev) => ({ ...prev, [lineNumber]: { socketId, userName: lockUser, color } }));
+    socket.on("line:locked", ({ lineNumber, socketId, userName: lu, color }) => {
+      setLineLocks((p) => ({ ...p, [lineNumber]: { socketId, userName: lu, color } }));
     });
 
-    // Line released by someone else
     socket.on("line:released", ({ lineNumber }) => {
-      setLineLocks((prev) => {
-        const next = { ...prev };
-        delete next[lineNumber];
-        return next;
-      });
+      setLineLocks((p) => { const n = { ...p }; delete n[lineNumber]; return n; });
     });
 
-    // This user was blocked from a line
-    socket.on("line:blocked", ({ message }) => {
-      showToast(message, "warning");
+    socket.on("line:blocked", ({ message }) => showToast(message, "warning"));
+
+    socket.on("chat:message", (msg) => setMessages((p) => [...p, msg]));
+
+    // History events
+    socket.on("history:updated", ({ snapshots: snaps }) => {
+      setSnapshots(snaps);
+      showToast("Version saved ✓", "success");
     });
 
-    // Chat message
-    socket.on("chat:message", (msg) => {
-      setMessages((prev) => [...prev, msg]);
+    socket.on("history:snapshot_code", ({ code: snapCode, language: snapLang, version }) => {
+      setPreviewCode({ code: snapCode, language: snapLang, version });
+      setPreviewLoading(false);
     });
 
-    // Heartbeat — sent every 3 seconds to keep line locks alive
-    const heartbeatInterval = setInterval(() => {
-      socket.emit("heartbeat", { roomId });
-    }, 3000);
+    const hb = setInterval(() => socket.emit("heartbeat", { roomId }), 3000);
 
     return () => {
-      socket.off("code:update");
-      socket.off("language:changed");
-      socket.off("room:users_updated");
-      socket.off("room:host_changed");
-      socket.off("room:join_request");
-      socket.off("line:locked");
-      socket.off("line:released");
-      socket.off("line:blocked");
-      socket.off("chat:message");
-      clearInterval(heartbeatInterval);
+      socket.off("code:update"); socket.off("language:changed");
+      socket.off("room:users_updated"); socket.off("room:host_changed");
+      socket.off("room:join_request"); socket.off("line:locked");
+      socket.off("line:released"); socket.off("line:blocked");
+      socket.off("chat:message"); socket.off("history:updated");
+      socket.off("history:snapshot_code");
+      clearInterval(hb);
     };
   }, [roomId]);
 
-  // ─── Scroll chat to bottom on new message ──────────────────────────────────
+  // ─── Scroll chat ───────────────────────────────────────────────────────────
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages]);
 
-  // ─── Monaco decorations for line locks ─────────────────────────────────────
+  // ─── Monaco decorations ────────────────────────────────────────────────────
   useEffect(() => {
     const editor = editorRef.current;
     const monaco = monacoRef.current;
     if (!editor || !monaco) return;
 
-    // Build new decorations from current lineLocks
-    const newDecorations = Object.entries(lineLocks).map(([lineNum, lock]) => ({
+    const newDecs = Object.entries(lineLocks).map(([lineNum, lock]) => ({
       range: new monaco.Range(Number(lineNum), 1, Number(lineNum), 1),
       options: {
-        isWholeLine:       true,
-        className:         "line-lock-decoration",
-        // Inline style via Monaco's custom CSS class + CSS variable trick
-        // We set a data attribute and use CSS to apply the right color
-        glyphMarginHoverMessage: { value: `Editing: ${lock.userName}` },
-        overviewRuler: {
-          color:    lock.color,
-          position: monaco.editor.OverviewRulerLane.Left,
-        },
-        // Store color and username in the decoration for tooltip
+        isWholeLine: true,
+        className: "line-lock-decoration",
+        overviewRuler: { color: lock.color, position: monaco.editor.OverviewRulerLane.Left },
         hoverMessage: { value: `**${lock.userName}** is editing this line` },
-        // Apply background color via inline style using a sticker approach
-        afterContentClassName: `lock-tag-${lock.socketId.slice(0, 6)}`,
       },
     }));
 
-    // Apply dynamic CSS for each user's color
-    const styleId = "lock-decoration-styles";
+    const styleId = "lock-styles";
     let styleEl = document.getElementById(styleId);
-    if (!styleEl) {
-      styleEl = document.createElement("style");
-      styleEl.id = styleId;
-      document.head.appendChild(styleEl);
-    }
+    if (!styleEl) { styleEl = document.createElement("style"); styleEl.id = styleId; document.head.appendChild(styleEl); }
+    styleEl.textContent = Object.entries(lineLocks).map(([, lock]) =>
+      `.monaco-editor .line-lock-decoration { background: ${lock.color}18 !important; border-left: 2px solid ${lock.color} !important; }`
+    ).join("\n");
 
-    const cssRules = Object.entries(lineLocks).map(([, lock]) => {
-      const safeId = lock.socketId.slice(0, 6);
-      return `
-        .lock-tag-${safeId}::after {
-          content: '';
-        }
-      `;
-    }).join("\n");
-
-    // Build per-line background color rules using Monaco line number selectors
-    // We inject a global CSS rule for each locked line
-    const lineRules = Object.entries(lineLocks).map(([lineNum, lock]) => `
-      .monaco-editor .view-lines .view-line:nth-child(${lineNum}) {
-        background-color: ${lock.color}22 !important;
-        border-left: 3px solid ${lock.color} !important;
-      }
-    `).join("\n");
-
-    styleEl.textContent = cssRules + lineRules;
-
-    decorationsRef.current = editor.deltaDecorations(decorationsRef.current, newDecorations);
+    decorationsRef.current = editor.deltaDecorations(decorationsRef.current, newDecs);
   }, [lineLocks]);
 
-  // ─── Monaco cursor change → line lock/release ──────────────────────────────
+  // ─── Monaco mount ──────────────────────────────────────────────────────────
   function handleEditorDidMount(editor, monaco) {
-    editorRef.current  = editor;
-    monacoRef.current  = monaco;
+    editorRef.current = editor;
+    monacoRef.current = monaco;
 
     editor.onDidChangeCursorPosition((e) => {
       const newLine = e.position.lineNumber;
       if (newLine === currentLine.current) return;
-
-      // Release previous line
-      if (currentLine.current !== null) {
+      if (currentLine.current !== null)
         socket.emit("line:release", { roomId, lineNumber: currentLine.current });
-      }
-
-      // Try to lock new line
       currentLine.current = newLine;
       socket.emit("line:lock", { roomId, lineNumber: newLine });
     });
-
-    // Override mouse down to check for hard block before cursor moves
-    editor.onMouseDown((e) => {
-      if (!e.target.position) return;
-      const clickedLine = e.target.position.lineNumber;
-      const lock = lineLocks[clickedLine];
-      if (lock && lock.socketId !== socket.id) {
-        showToast(`${lock.userName} is editing line ${clickedLine}`, "warning");
-        // Prevent cursor move by immediately moving it back
-        // (line:blocked event from server will also fire)
-      }
-    });
   }
 
-  // ─── Code change ───────────────────────────────────────────────────────────
   function handleCodeChange(value) {
-    const nextCode = value ?? "";
-    previousCode.current = nextCode;
-    setCode(nextCode);
-    socket.emit("code:update", { roomId, code: nextCode });
+    const next = value ?? "";
+    previousCode.current = next;
+    setCode(next);
+    socket.emit("code:update", { roomId, code: next });
   }
 
-  // ─── Language change (host only) ───────────────────────────────────────────
-  function handleLanguageChange(e) {
-    const lang = e.target.value;
+  // ─── Actions ───────────────────────────────────────────────────────────────
+  function handleLanguageChange(lang) {
     socket.emit("language:change", { roomId, language: lang });
+    setSidebar(null);
   }
 
-  // ─── Approve / Deny ────────────────────────────────────────────────────────
-  function approve(targetSocketId) {
-    socket.emit("room:approve", { roomId, targetSocketId });
-    setPendingRequests((prev) => prev.filter((r) => r.socketId !== targetSocketId));
+  function approve(id) {
+    socket.emit("room:approve", { roomId, targetSocketId: id });
+    setPendingRequests((p) => p.filter((r) => r.socketId !== id));
   }
 
-  function deny(targetSocketId) {
-    socket.emit("room:deny", { roomId, targetSocketId });
-    setPendingRequests((prev) => prev.filter((r) => r.socketId !== targetSocketId));
+  function deny(id) {
+    socket.emit("room:deny", { roomId, targetSocketId: id });
+    setPendingRequests((p) => p.filter((r) => r.socketId !== id));
   }
 
-  // ─── Kick ──────────────────────────────────────────────────────────────────
-  function kick(targetSocketId) {
-    socket.emit("room:kick", { roomId, targetSocketId });
-  }
+  function kick(id) { socket.emit("room:kick", { roomId, targetSocketId: id }); }
 
-  // ─── Chat ──────────────────────────────────────────────────────────────────
   function sendMessage() {
     const msg = chatText.trim();
     if (!msg) return;
@@ -309,23 +243,32 @@ export default function RoomScreen({ roomData, setRoomData, onLeave }) {
     setChatText("");
   }
 
-  // ─── Run code ──────────────────────────────────────────────────────────────
+  function saveVersion() {
+    socket.emit("history:save", { roomId });
+  }
+
+  function viewSnapshot(version) {
+    setPreviewLoading(true);
+    setPreviewCode(null);
+    socket.emit("history:view", { roomId, version });
+  }
+
   async function runCode() {
     setIsRunning(true);
+    setOutputOpen(true);
     setOutputLines([{ text: "Running…", type: "meta" }]);
     try {
       const res = await fetch("http://localhost:4000/api/run", {
-        method:  "POST",
+        method: "POST",
         headers: { "Content-Type": "application/json" },
-        body:    JSON.stringify({ language, code }),
+        body: JSON.stringify({ language, code }),
       });
       if (!res.ok) {
         const err = await res.json().catch(() => ({}));
         setOutputLines([{ text: err.error ?? `Server error: ${res.status}`, type: "stderr" }]);
         return;
       }
-      const result = await res.json();
-      setOutputLines(parseRunResult(result));
+      setOutputLines(parseRunResult(await res.json()));
     } catch {
       setOutputLines([{ text: "Could not reach the backend server.", type: "stderr" }]);
     } finally {
@@ -333,48 +276,63 @@ export default function RoomScreen({ roomData, setRoomData, onLeave }) {
     }
   }
 
-  // ─── Copy room ID ──────────────────────────────────────────────────────────
   function copyRoomId() {
     navigator.clipboard.writeText(roomId).catch(() => {});
     showToast("Room ID copied!", "success");
   }
 
-  // ─── Render ────────────────────────────────────────────────────────────────
+  function openRightTab(tab) {
+    setRightTab((p) => (p === tab ? null : tab));
+  }
 
+  // ─── Render ────────────────────────────────────────────────────────────────
   const userList = Object.entries(users);
-  const lineCount = useMemo(() => code.split("\n").length, [code]);
 
   return (
     <div className="app-shell">
       <Toast toasts={toasts} />
 
-      {/* ── Top bar ─────────────────────────────────────────────────────── */}
+      {/* ── Topbar ──────────────────────────────────────────────────────── */}
       <header className="topbar">
         <div className="topbar-left">
-          <h1>CodeDrive</h1>
+          <button
+            className={`menu-btn${sidebar ? " menu-btn--active" : ""}`}
+            onClick={() => setSidebar((p) => (p ? null : "open"))}
+            title="Menu"
+          >
+            <span /><span /><span />
+          </button>
+          <h1 className="topbar-brand">CodeDrive</h1>
           <div className="room-id-badge">
             <span>{roomId}</span>
             <button className="btn-ghost copy-btn" onClick={copyRoomId}>Copy</button>
           </div>
         </div>
 
-        <div className="topbar-users">
+        <div className="topbar-center">
           {userList.map(([sid, user]) => (
-            <div key={sid} className="user-dot-wrap" title={user.name}>
-              <span
-                className="user-dot"
-                style={{ backgroundColor: user.color }}
-              />
+            <div key={sid} className="user-pill" title={user.name}>
+              <span className="user-dot" style={{ backgroundColor: user.color }} />
               <span className="user-dot-name">{user.name}</span>
               {user.isHost && <span className="host-badge">HOST</span>}
             </div>
           ))}
         </div>
 
-        <button className="btn-ghost" onClick={onLeave}>Leave</button>
+        <div className="topbar-right">
+          <button
+            className={`topbar-action-btn${rightTab === "chat" ? " active" : ""}`}
+            onClick={() => openRightTab("chat")}
+          >💬 Chat</button>
+          <button
+            className={`topbar-action-btn${rightTab === "history" ? " active" : ""}`}
+            onClick={() => openRightTab("history")}
+          >🕓 History {snapshots.length > 0 && <span className="history-count">{snapshots.length}</span>}</button>
+          <button className="btn-ghost topbar-leave" onClick={onLeave}>Leave</button>
+        </div>
       </header>
 
-      {/* ── Pending requests panel (host only) ──────────────────────────── */}
+      {/* ── Pending requests ─────────────────────────────────────────── */}
       {isHost && pendingRequests.length > 0 && (
         <div className="pending-panel">
           <strong>Join Requests</strong>
@@ -388,130 +346,223 @@ export default function RoomScreen({ roomData, setRoomData, onLeave }) {
         </div>
       )}
 
-      {/* ── Workspace ───────────────────────────────────────────────────── */}
-      <div className="workspace">
+      {/* ── Body ─────────────────────────────────────────────────────── */}
+      <div className="body-area">
 
-        {/* Left panel */}
-        <aside className="left-panel">
-          <label className="field-label">
-            Language
-            <select
-              value={language}
-              onChange={handleLanguageChange}
-              disabled={!isHost}
-              title={isHost ? "" : "Only the host can change language"}
-            >
-              <option value="javascript">JavaScript</option>
-              <option value="python">Python</option>
-              <option value="java">Java</option>
-              <option value="cpp">C++</option>
-            </select>
-          </label>
-          {!isHost && (
-            <p className="host-only-hint">Only the host can change language</p>
-          )}
+        {/* ── Left slide-out sidebar ──────────────────────────────────── */}
+        <div className={`sidebar${sidebar ? " sidebar--open" : ""}`}>
 
-          <button
-            className="btn-primary run-button"
-            onClick={runCode}
-            disabled={isRunning}
-          >
-            {isRunning ? "Running…" : "▶ Run Code"}
-          </button>
-
-          {/* Color legend */}
-          <h2>Who's Here</h2>
-          <div className="color-legend">
-            {userList.map(([sid, user]) => (
-              <div key={sid} className="legend-row">
-                <span className="legend-dot" style={{ backgroundColor: user.color }} />
-                <span className="legend-name">{user.name}</span>
-                {user.isHost && <span className="legend-host">HOST</span>}
-                {isHost && sid !== socket.id && (
-                  <button className="btn-kick" onClick={() => kick(sid)}>Kick</button>
-                )}
-              </div>
-            ))}
+          {/* Run */}
+          <div className="sidebar-section">
+            <p className="sidebar-label">Run</p>
+            <button className="sidebar-run-btn" onClick={() => { runCode(); setSidebar(null); }} disabled={isRunning}>
+              {isRunning ? "Running…" : "▶  Run Code"}
+            </button>
           </div>
 
-          {/* Line ownership */}
-          <h2 style={{ marginTop: 18 }}>Line Locks</h2>
-          <div className="line-list">
-            {Object.entries(lineLocks).length === 0 ? (
-              <p className="no-locks">No lines being edited</p>
-            ) : (
-              Object.entries(lineLocks).map(([line, lock]) => (
-                <div key={line} className="line-row">
-                  <span>Line {line}</span>
-                  <strong style={{ color: lock.color }}>{lock.userName}</strong>
+          <div className="sidebar-divider" />
+
+          {/* Save version */}
+          <div className="sidebar-section">
+            <p className="sidebar-label">Version History</p>
+            <button className="sidebar-save-btn" onClick={() => { saveVersion(); setSidebar(null); }}>
+              💾  Save Version
+            </button>
+          </div>
+
+          <div className="sidebar-divider" />
+
+          {/* Language */}
+          <div className="sidebar-section">
+            <p className="sidebar-label">
+              Language {!isHost && <span className="sidebar-hint">(host only)</span>}
+            </p>
+            <div className="lang-options">
+              {Object.entries(LANG_LABELS).map(([key, label]) => (
+                <button
+                  key={key}
+                  className={`lang-btn${language === key ? " lang-btn--active" : ""}`}
+                  onClick={() => isHost && handleLanguageChange(key)}
+                  disabled={!isHost}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="sidebar-divider" />
+
+          {/* Members */}
+          <div className="sidebar-section">
+            <p className="sidebar-label">Members</p>
+            <div className="members-list">
+              {userList.map(([sid, user]) => (
+                <div
+                  key={sid}
+                  className="member-chip"
+                  style={{
+                    background: user.color + "22",
+                    border: `1px solid ${user.color}55`,
+                    color: user.color,
+                  }}
+                >
+                  <span className="member-name">{user.name}</span>
+                  {user.isHost && <span className="member-host-badge">HOST</span>}
+                  {isHost && sid !== socket.id && (
+                    <button
+                      className="member-kick"
+                      onClick={() => kick(sid)}
+                      style={{ color: user.color }}
+                    >✕</button>
+                  )}
                 </div>
-              ))
+              ))}
+            </div>
+          </div>
+
+        </div>
+
+        {sidebar && <div className="sidebar-overlay" onClick={() => setSidebar(null)} />}
+
+        {/* ── Editor + Output ──────────────────────────────────────────── */}
+        <div className="editor-column">
+          <section className="editor-panel">
+            <Editor
+              height="100%"
+              theme="vs-dark"
+              language={MONACO_LANG[language]}
+              value={code}
+              onChange={handleCodeChange}
+              onMount={handleEditorDidMount}
+              options={{ minimap: { enabled: false }, fontSize: 14, wordWrap: "on", scrollBeyondLastLine: false }}
+            />
+          </section>
+
+          <div className={`output-tray${outputOpen ? " output-tray--open" : ""}`}>
+            <div className="output-tray-header" onClick={() => setOutputOpen((p) => !p)}>
+              <span>Output</span>
+              <span className="output-tray-chevron">{outputOpen ? "▼" : "▲"}</span>
+            </div>
+            {outputOpen && (
+              <pre className="output-pre">
+                {outputLines === null
+                  ? <span className="output-meta">Run your code to see output here.</span>
+                  : outputLines.map((line, i) => (
+                      <span key={i} className={`output-line output-${line.type}`}>{line.text}{"\n"}</span>
+                    ))
+                }
+              </pre>
             )}
           </div>
-        </aside>
+        </div>
 
-        {/* Editor */}
-        <section className="editor-panel">
-          <Editor
-            height="100%"
-            theme="vs-dark"
-            language={MONACO_LANG[language]}
-            value={code}
-            onChange={handleCodeChange}
-            onMount={handleEditorDidMount}
-            options={{
-              minimap:   { enabled: false },
-              fontSize:  14,
-              wordWrap:  "on",
-              scrollBeyondLastLine: false,
-            }}
-          />
-        </section>
+        {/* ── Right panel (Chat | History) ─────────────────────────────── */}
+        <div className={`right-panel${rightTab ? " right-panel--open" : ""}`}>
 
-        {/* Right panel */}
-        <aside className="right-panel">
+          {/* Tab bar */}
+          <div className="right-panel-tabs">
+            <button
+              className={`rp-tab${rightTab === "chat" ? " rp-tab--active" : ""}`}
+              onClick={() => openRightTab("chat")}
+            >💬 Chat</button>
+            <button
+              className={`rp-tab${rightTab === "history" ? " rp-tab--active" : ""}`}
+              onClick={() => openRightTab("history")}
+            >🕓 History</button>
+            <button className="rp-close btn-ghost" onClick={() => setRightTab(null)}>✕</button>
+          </div>
 
-          {/* Output */}
-          <section className="output-box">
-            <h2>Output</h2>
-            <pre className="output-pre">
-              {outputLines === null
-                ? <span className="output-meta">Run your code to see output here.</span>
-                : outputLines.map((line, i) => (
-                    <span key={i} className={`output-line output-${line.type}`}>
-                      {line.text}{"\n"}
-                    </span>
-                  ))
-              }
-            </pre>
-          </section>
-
-          {/* Chat */}
-          <section className="chat-box">
-            <h2>Room Chat</h2>
-            <div className="messages">
-              {messages.map((msg) => (
-                <article key={msg.id}>
-                  <strong style={{ color: users[msg.socketId]?.color ?? "#888" }}>
-                    {msg.userName}
-                  </strong>
-                  <p>{msg.message}</p>
-                </article>
-              ))}
-              <div ref={messagesEndRef} />
+          {/* ── Chat tab ──────────────────────────────────────────────── */}
+          {rightTab === "chat" && (
+            <div className="rp-content">
+              <div className="messages">
+                {messages.length === 0 && <p className="no-messages">No messages yet. Say hi!</p>}
+                {messages.map((msg) => (
+                  <article key={msg.id}>
+                    <strong style={{ color: users[msg.socketId]?.color ?? "#888" }}>{msg.userName}</strong>
+                    <p>{msg.message}</p>
+                  </article>
+                ))}
+                <div ref={messagesEndRef} />
+              </div>
+              <div className="chat-input">
+                <input
+                  value={chatText}
+                  onChange={(e) => setChatText(e.target.value)}
+                  onKeyDown={(e) => { if (e.key === "Enter") sendMessage(); }}
+                  placeholder="Send a message…"
+                />
+                <button onClick={sendMessage}>Send</button>
+              </div>
             </div>
-            <div className="chat-input">
-              <input
-                value={chatText}
-                onChange={(e) => setChatText(e.target.value)}
-                onKeyDown={(e) => { if (e.key === "Enter") sendMessage(); }}
-                placeholder="Send a message…"
-              />
-              <button onClick={sendMessage}>Send</button>
-            </div>
-          </section>
+          )}
 
-        </aside>
+          {/* ── History tab ───────────────────────────────────────────── */}
+          {rightTab === "history" && (
+            <div className="rp-content history-content">
+              {snapshots.length === 0 ? (
+                <div className="history-empty">
+                  <p>No saved versions yet.</p>
+                  <p className="history-empty-hint">Click "Save Version" in the menu to save the current state.</p>
+                </div>
+              ) : (
+                <div className="snapshot-list">
+                  {[...snapshots].reverse().map((snap) => (
+                    <button
+                      key={snap.version}
+                      className={`snapshot-item${previewCode?.version === snap.version ? " snapshot-item--active" : ""}`}
+                      onClick={() => viewSnapshot(snap.version)}
+                    >
+                      <div className="snapshot-top">
+                        <span className="snapshot-version">v{snap.version}</span>
+                        <span className="snapshot-time">{formatTime(snap.timestamp)}</span>
+                      </div>
+                      <div className="snapshot-by">
+                        <span
+                          className="snapshot-dot"
+                          style={{ background: snap.savedByColor }}
+                        />
+                        {snap.savedBy} · {snap.language}
+                      </div>
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {/* Preview area */}
+              {previewLoading && (
+                <div className="snapshot-preview-loading">Loading…</div>
+              )}
+              {previewCode && !previewLoading && (
+                <div className="snapshot-preview">
+                  <div className="snapshot-preview-header">
+                    <span>v{previewCode.version} preview</span>
+                    <span className="snapshot-preview-lang">{previewCode.language}</span>
+                  </div>
+                  <div className="snapshot-preview-editor">
+                    <Editor
+                      height="100%"
+                      theme="vs-dark"
+                      language={MONACO_LANG[previewCode.language]}
+                      value={previewCode.code}
+                      options={{
+                        readOnly: true,
+                        minimap: { enabled: false },
+                        fontSize: 12,
+                        wordWrap: "on",
+                        scrollBeyondLastLine: false,
+                        lineNumbers: "on",
+                      }}
+                    />
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+        </div>
+
       </div>
     </div>
   );
